@@ -297,3 +297,34 @@ class TestPhotoMessage:
         assert len(saved) == 1 and saved[0].read_bytes() == jpg
         assert f"[[{saved[0].name}]]" in (vault / "Claude" / "LINE引き継ぎ.md").read_text(encoding="utf-8")
         assert saved[0].name in respond.call_args.kwargs["user_text"]
+
+
+class TestReplyFirst:
+    """AI replies use the free reply API; push is only a fallback."""
+
+    async def test_reply_used_when_token_valid(self) -> None:
+        from ai_journaling_agent.adapters.line.bot import _send_text
+
+        api = AsyncMock()
+        await _send_text(api, OWNER, "やあ", "tok")
+        api.reply_message.assert_awaited_once()
+        api.push_message.assert_not_called()
+
+    async def test_falls_back_to_push_when_reply_fails(self) -> None:
+        from linebot.v3.messaging.exceptions import ApiException  # type: ignore[import-untyped]
+
+        from ai_journaling_agent.adapters.line.bot import _send_text
+
+        api = AsyncMock()
+        api.reply_message.side_effect = ApiException(status=400, reason="Invalid reply token")
+        await _send_text(api, OWNER, "やあ", "expired")
+        api.push_message.assert_awaited_once()
+
+    async def test_push_failure_is_logged_not_raised(self) -> None:
+        from linebot.v3.messaging.exceptions import ApiException  # type: ignore[import-untyped]
+
+        from ai_journaling_agent.adapters.line.bot import _send_text
+
+        api = AsyncMock()
+        api.push_message.side_effect = ApiException(status=429, reason="Too Many Requests")
+        await _send_text(api, OWNER, "やあ", None)  # must not raise

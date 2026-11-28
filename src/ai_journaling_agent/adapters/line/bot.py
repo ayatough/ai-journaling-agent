@@ -15,8 +15,10 @@ from linebot.v3.messaging import (  # type: ignore[import-untyped]
     AsyncMessagingApiBlob,
     Configuration,
     PushMessageRequest,
+    ReplyMessageRequest,
     TextMessage,
 )
+from linebot.v3.messaging.exceptions import ApiException  # type: ignore[import-untyped]
 from linebot.v3.webhook import WebhookParser  # type: ignore[import-untyped]
 from linebot.v3.webhooks import (  # type: ignore[import-untyped]
     FollowEvent,
@@ -62,6 +64,21 @@ def is_owner_event(event: object, owner_user_id: str) -> bool:
     return bool(user_id) and user_id == owner_user_id
 
 
+async def _send_text(line_api: AsyncMessagingApi, user_id: str, text: str, reply_token: str | None) -> None:
+    """Send via the reply API when possible (free and not counted toward LINE's monthly limit), else push."""
+    messages = [TextMessage(text=text)]
+    if reply_token:
+        try:
+            await line_api.reply_message(ReplyMessageRequest(reply_token=reply_token, messages=messages))
+            return
+        except ApiException as exc:
+            logger.warning("Reply failed (%s); falling back to push", exc.status)
+    try:
+        await line_api.push_message(PushMessageRequest(to=user_id, messages=messages))
+    except ApiException as exc:
+        logger.error("Push failed (%s): %s", exc.status, (exc.body or "")[:200])
+
+
 async def _respond_to_user(
     user_id: str,
     user_text: str,
@@ -69,20 +86,15 @@ async def _respond_to_user(
     access_token: str,
     checkin_tracker: CheckInTracker,
     profile_repository: JsonUserProfileRepository,
+    reply_token: str | None = None,
 ) -> None:
-    """Background task: generate AI response and push to LINE."""
+    """Background task: generate the AI response and send it to LINE (reply first, push as fallback)."""
     profile = profile_repository.get(user_id)
     # Check-ins are generated inside the same conversation (see checkin_cmd), so no wrapper is needed.
     response = await responder.generate_response(user_id, user_text, profile=profile)
     configuration = Configuration(access_token=access_token)
     async with AsyncApiClient(configuration) as api_client:
-        line_api = AsyncMessagingApi(api_client)
-        await line_api.push_message(
-            PushMessageRequest(
-                to=user_id,
-                messages=[TextMessage(text=response)],
-            )
-        )
+        await _send_text(AsyncMessagingApi(api_client), user_id, response, reply_token)
     # Profile auto-update
     if profile is None:
         profile = UserProfile(user_id=user_id)
@@ -199,6 +211,7 @@ def create_app(settings: Settings) -> FastAPI:
                         _respond_to_user,
                         user_id=event.source.user_id,
                         user_text=event.message.text,
+                        reply_token=getattr(event, "reply_token", None),
                         responder=responder,
                         access_token=settings.line_channel_access_token,
                         checkin_tracker=checkin_tracker,
@@ -219,6 +232,7 @@ def create_app(settings: Settings) -> FastAPI:
                         _respond_to_user,
                         user_id=event.source.user_id,
                         user_text=note,
+                        reply_token=getattr(event, "reply_token", None),
                         responder=responder,
                         access_token=settings.line_channel_access_token,
                         checkin_tracker=checkin_tracker,

@@ -74,8 +74,25 @@ def write_checkin_with_ai(settings: Settings, kind: str, now: datetime, hint: st
         return ""
 
 
+def push_quota_left(settings: Settings) -> int | None:
+    """Remaining LINE push messages this month (None = unlimited or unknown)."""
+    from linebot.v3.messaging import ApiClient, Configuration, MessagingApi  # type: ignore[import-untyped]
+
+    try:
+        with ApiClient(Configuration(access_token=settings.line_channel_access_token)) as api_client:
+            api = MessagingApi(api_client)
+            quota = api.get_message_quota()
+            if getattr(quota.type, "value", quota.type) != "limited" or quota.value is None:
+                return None
+            used = api.get_message_quota_consumption().total_usage
+            return max(0, int(quota.value) - int(used))
+    except Exception as exc:  # noqa: BLE001 - a failed check must not block the check-in
+        print(f"Warning: could not read LINE quota: {exc}", file=sys.stderr)
+        return None
+
+
 def _push(settings: Settings, text: str) -> None:
-    from linebot.v3.messaging import (  # type: ignore[import-untyped]
+    from linebot.v3.messaging import (
         ApiClient,
         Configuration,
         MessagingApi,
@@ -132,6 +149,10 @@ def main(argv: list[str] | None = None) -> None:
         if not settings.owner_user_id:
             print("Error: OWNER_USER_ID is not set", file=sys.stderr)
             sys.exit(1)
+        if push_quota_left(settings) == 0:
+            # Don't let the agent write a message that can't be delivered (it would sit in the conversation).
+            print(f"Skipped {kind} check-in: LINE monthly push limit reached (replies to the user still work).")
+            return
         digest = pending_digest(tracker, settings, now)
         hint = digest_hint(*digest) if digest else None
         message = write_checkin_with_ai(settings, kind, now, hint)
